@@ -1,0 +1,185 @@
+#!/bin/bash
+
+# VenusOS-RpiMonitor setup script
+# The Raspberry Pi running Venus OS as one device ("Raspberry Pi 5"): CPU temperature, 5 V supply,
+# under-voltages, throttling, PMIC, system load... with a few controls; plus the 1-Wire
+# temperature sensors (DS18B20...). It replaces VenusOS-PiPower and VenusOS-TemperatureService:
+# PackageManager installs it only once both are uninstalled (packageDependencies), and the
+# service takes their counters and settings over at its first start.
+#
+# This script installs/uninstalls:
+#   - the dbus-rpi-monitor runit service (SetupHelper, services/dbus-rpi-monitor), which runs the
+#     code straight from this package directory
+#   - the 1-Wire bus: a "dtoverlay=w1-gpio,gpiopin=N" block in /u-boot/config.txt, between
+#     "#### VenusOS-RpiMonitor 1-Wire" lines. GPIO N comes from, in this order:
+#       1. the option file /data/setupOptions/VenusOS-RpiMonitor/onewireGpio (a GPIO number)
+#       2. the 1-Wire bus running now (device tree): the overlay of VenusOS-TemperatureService
+#          is still loaded until the next boot, so its GPIO is kept when replacing it
+#     Nothing is added when another w1-gpio line is already active in config.txt, or when no
+#     GPIO is known (then no 1-Wire bus: the CPU device works without it).
+#   - the gui-v2 plugin (gui-v2/RpiMonitor.json, built by gui-v2/build.py): the "Maintenance" page
+#     under Settings > Devices > Raspberry Pi 5. Venus OS apps live in /data/apps/available/<name>
+#     and are enabled by a link in /data/apps/enabled/; gui-v2 and dbus-flashmq (remote console)
+#     read /data/apps/enabled/<name>/gui-v2/<name>.json.
+# User data is never removed: counters and GUI choices (localsettings /Settings/Devices/
+# raspberrypi and w1_*), run marker /data/conf/rpi-monitor.json.
+
+packageDir="$(dirname "$(realpath "$0")")"
+
+#### following line incorporates helper resources into this script
+source "/data/SetupHelper/HelperResources/IncludeHelpers"
+#### end of lines to include helper resources
+
+SERVICE=dbus-rpi-monitor
+configFile="/u-boot/config.txt"
+w1Begin="#### VenusOS-RpiMonitor 1-Wire"
+w1End="#### end VenusOS-RpiMonitor 1-Wire"
+w1OptionFile="/data/setupOptions/VenusOS-RpiMonitor/onewireGpio"
+appName=RpiMonitor
+appAvailable="/data/apps/available/$appName"
+appEnabled="/data/apps/enabled/$appName"
+
+# GPIO of the 1-Wire bus running now (w1-gpio overlay node in the live device tree), or nothing
+liveOneWireGpio ()
+{
+    python3 -c '
+import glob, struct
+for node in sorted(glob.glob("/proc/device-tree/onewire@*")):
+    try:
+        if b"w1-gpio" not in open(node + "/compatible", "rb").read():
+            continue
+        print(struct.unpack(">3I", open(node + "/gpios", "rb").read()[:12])[1])
+        break
+    except Exception:
+        pass
+' 2> /dev/null
+}
+
+#### running manually and target just install or uninstall
+if [ $scriptAction == 'NONE' ] ; then
+    echo
+    echo "This package shows the Raspberry Pi running Venus OS as one device (temperature, 5 V supply,"
+    echo "under-voltages, throttling, system) and its 1-Wire temperature sensors"
+    echo
+    scriptAction=$(promptForAction)
+fi
+
+if [ $scriptAction == 'INSTALL' ] ; then
+    logMessage "installing VenusOS-RpiMonitor"
+
+    # Fix line endings (CRLF -> LF) in case files were edited on Windows
+    find "$packageDir/src" "$packageDir/services" -type f \( -name '*.py' -o -name 'run' \) \
+        -exec sed -i 's/\r//g' {} +
+    chmod +x "$packageDir/src/main.py" "$packageDir/services/$SERVICE/run" \
+        "$packageDir/services/$SERVICE/log/run"
+    logMessage "line endings normalized (LF)"
+
+    # Checks: warnings only, the service publishes what it can read
+    if ! python3 -c 'import dbus, dbus.mainloop.glib; from gi.repository import GLib' 2> /dev/null ; then
+        logMessage "WARNING: dbus-python or GLib missing: the service cannot run"
+    fi
+    if [ ! -f /opt/victronenergy/dbus-systemcalc-py/ext/velib_python/vedbus.py ] ; then
+        logMessage "WARNING: velib_python not found: nothing can be published on D-Bus"
+    fi
+    if [ ! -e /dev/vcio ] ; then
+        logMessage "WARNING: /dev/vcio missing: no supply voltage, PMIC or throttling data"
+    fi
+    if ! grep -qx rpi_volt /sys/class/hwmon/hwmon*/name 2> /dev/null ; then
+        logMessage "WARNING: no rpi_volt hwmon device: under-voltages come from the kernel log only"
+    fi
+
+    # 1-Wire bus
+    if [ ! -f "$configFile" ] ; then
+        logMessage "WARNING: $configFile not found: 1-Wire bus not set up"
+    elif grep -qF "$w1Begin" "$configFile" ; then
+        logMessage "1-Wire bus already set up by this package in $configFile"
+    elif grep -qE '^[[:space:]]*dtoverlay=w1-gpio' "$configFile" ; then
+        logMessage "a w1-gpio overlay is already active in $configFile: left as it is"
+    else
+        gpio=""
+        if [ -f "$w1OptionFile" ] ; then
+            gpio=$(tr -dc '0-9' < "$w1OptionFile")
+        fi
+        live=$(liveOneWireGpio)
+        if [ -z "$gpio" ] ; then
+            gpio="$live"
+        fi
+        if [ -n "$gpio" ] ; then
+            # make sure the file ends with a newline before appending
+            if [ -n "$(tail -c 1 "$configFile")" ] ; then
+                echo >> "$configFile"
+            fi
+            {
+                echo "$w1Begin"
+                echo "dtoverlay=w1-gpio,gpiopin=$gpio"
+                echo "$w1End"
+            } >> "$configFile"
+            logMessage "1-Wire bus on GPIO $gpio added to $configFile"
+            if [ "$live" != "$gpio" ] ; then
+                logMessage "the 1-Wire bus starts at the next reboot"
+                rebootNeeded=true
+            fi
+        else
+            logMessage "no 1-Wire GPIO known ($w1OptionFile, running bus): no 1-Wire bus set up"
+        fi
+    fi
+
+    # gui-v2 plugin. gui-v2 1.3.22 loads a new plugin at once (it watches the directories: write
+    # under another name, then rename, so that the file appears whole). But after an UPDATE of a
+    # plugin it keeps showing the previous version of its pages until it restarts (seen on Venus OS
+    # v3.85): restart it then. SetupHelper's own restartGui flag only restarts GUI v1.
+    pluginUpdated=false
+    if [ -f "$packageDir/gui-v2/$appName.json" ] ; then
+        mkdir -p "$appAvailable/gui-v2" /data/apps/enabled
+        if [ -f "$appAvailable/gui-v2/$appName.json" ] \
+                && ! cmp -s "$packageDir/gui-v2/$appName.json" "$appAvailable/gui-v2/$appName.json" ; then
+            pluginUpdated=true
+        fi
+        cp "$packageDir/gui-v2/$appName.json" "$appAvailable/gui-v2/$appName.json.new"
+        mv -f "$appAvailable/gui-v2/$appName.json.new" "$appAvailable/gui-v2/$appName.json"
+        if [ -L "$appEnabled" ] || [ ! -e "$appEnabled" ] ; then
+            ln -sfn "$appAvailable" "$appEnabled"
+            logMessage "gui-v2 plugin installed: Settings > Devices > Raspberry Pi 5 > Maintenance"
+        else
+            logMessage "WARNING: $appEnabled is not a link: gui-v2 plugin not enabled"
+        fi
+    else
+        logMessage "WARNING: gui-v2/$appName.json missing: no Maintenance page"
+    fi
+    if $pluginUpdated ; then
+        if $deferGuiRestart ; then
+            logMessage "gui-v2 plugin updated: the GUI must be restarted to show it"
+        elif type restartGuiV2Service > /dev/null 2>&1 ; then
+            logMessage "gui-v2 plugin updated"
+            restartGuiV2Service
+        elif [ -e /service/start-gui ] ; then
+            logMessage "gui-v2 plugin updated: restarting the GUI"
+            svc -t /service/start-gui
+        fi
+    fi
+
+    # The service runs this directory's code: restart it so an update takes effect
+    # (SetupHelper itself only restarts it when its run file changes)
+    if serviceIsUp $SERVICE ; then
+        svc -t "/service/$SERVICE"
+        logMessage "$SERVICE restarted"
+    fi
+fi
+
+if [ $scriptAction == 'UNINSTALL' ] ; then
+    logMessage "uninstalling VenusOS-RpiMonitor"
+    if [ -f "$configFile" ] && grep -qF "$w1Begin" "$configFile" ; then
+        sed -i -e "/^$w1Begin\$/,/^$w1End\$/d" "$configFile"
+        logMessage "1-Wire overlay removed from $configFile (the bus stops at the next reboot)"
+    fi
+    if [ -L "$appEnabled" ] ; then
+        rm -f "$appEnabled"
+    fi
+    rm -rf "$appAvailable"
+    logMessage "gui-v2 plugin removed"
+    logMessage "counters and GUI settings kept in localsettings, run marker /data/conf/rpi-monitor.json kept"
+fi
+
+# Let SetupHelper handle:
+#   INSTALL_SERVICES — installs (or on uninstall removes) the dbus-rpi-monitor runit service
+endScript INSTALL_SERVICES

@@ -1,0 +1,17 @@
+v1.0:
+  - Initial release: the Raspberry Pi running Venus OS as one device, "Raspberry Pi 5"
+      (com.victronenergy.temperature.raspberrypi, device instance 100: the CPU temperature
+      keeps the class and instance it had, so its VRM history goes on)
+  - Readings as native indicators (Settings > Devices > Raspberry Pi 5 > Inputs, and on demand
+      in the Switches pane): 5 V supply, under-voltages, throttling, USB current limit, abrupt
+      shutdowns, PMIC power and temperature, RP1, CPU load and frequency, memory, /data, uptime
+  - Full detail under /Pi/... (D-Bus, MQTT): PMIC rails, USB-PD offers, firmware, bootloader,
+      reset reason, SD card, USB devices, RTC battery...
+  - "Maintenance" page under the device (gui-v2 plugin, English and French): readings in the
+      Switches pane, LEDs, CPU power saving, counters with a confirmed reset, reboot
+  - 1-Wire temperature sensors (DS18B20...), one device each, with offset; GPIO kept from the
+      running bus or set in /data/setupOptions/VenusOS-RpiMonitor/onewireGpio
+  - Counters in localsettings; clean-stop marker in /data/conf/rpi-monitor.json
+  - Replaces VenusOS-PiPower and VenusOS-TemperatureService (packageDependencies) and takes
+      over their counters and settings at the first start
+  - Tested on Venus OS v3.85, Raspberry Pi 5
